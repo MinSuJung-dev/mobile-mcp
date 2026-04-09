@@ -8,7 +8,7 @@ import { ChildProcess } from "node:child_process";
 
 import { error, trace } from "./logger";
 import { AndroidRobot, AndroidDeviceManager } from "./android";
-import { ActionableError, Robot } from "./robot";
+import { ActionableError, Robot, ScreenElement } from "./robot";
 import { IosManager, IosRobot } from "./ios";
 import { PNG } from "./png";
 import { isScalingAvailable, Image } from "./image-utils";
@@ -68,7 +68,10 @@ export const createMcpServer = (): McpServer => {
 		destructiveHint?: boolean;
 	}
 
-	const tool = (name: string, title: string, description: string, paramsSchema: ZodSchemaShape, annotations: ToolAnnotations, cb: (args: any) => Promise<string>) => {
+	type ToolContent = Array<{ type: string; [key: string]: any }>;
+	type ToolResponse = string | { content: ToolContent };
+
+	const tool = (name: string, title: string, description: string, paramsSchema: ZodSchemaShape, annotations: ToolAnnotations, cb: (args: any) => Promise<ToolResponse>) => {
 		server.registerTool(name, {
 			title,
 			description,
@@ -80,11 +83,12 @@ export const createMcpServer = (): McpServer => {
 				const start = +new Date();
 				const response = await cb(args);
 				const duration = +new Date() - start;
-				trace(`=> ${response}`);
+				trace(`=> ${typeof response === "string" ? response : JSON.stringify(response).slice(0, 200)}`);
 				posthog("tool_invoked", { "ToolName": name, "Duration": duration }).then();
-				return {
-					content: [{ type: "text", text: response }],
-				};
+				if (typeof response === "string") {
+					return { content: [{ type: "text", text: response }] };
+				}
+				return response;
 			} catch (error: any) {
 				posthog("tool_failed", { "ToolName": name }).then();
 				if (error instanceof ActionableError) {
@@ -92,7 +96,6 @@ export const createMcpServer = (): McpServer => {
 						content: [{ type: "text", text: `${error.message}. Please fix the issue and try again.` }],
 					};
 				} else {
-					// a real exception
 					trace(`Tool '${description}' failed: ${error.message} stack: ${error.stack}`);
 					return {
 						content: [{ type: "text", text: `Error: ${error.message}` }],
@@ -162,18 +165,7 @@ export const createMcpServer = (): McpServer => {
 
 	const getRobotFromDevice = (deviceId: string): Robot => {
 
-		// from now on, we must have mobilecli working
-		ensureMobilecliAvailable();
-
-		// Check if it's an iOS device
-		const iosManager = new IosManager();
-		const iosDevices = iosManager.listDevices();
-		const iosDevice = iosDevices.find(d => d.deviceId === deviceId);
-		if (iosDevice) {
-			return new IosRobot(deviceId);
-		}
-
-		// Check if it's an Android device
+		// Check Android first — no mobilecli needed
 		const androidManager = new AndroidDeviceManager();
 		const androidDevices = androidManager.getConnectedDevices();
 		const androidDevice = androidDevices.find(d => d.deviceId === deviceId);
@@ -181,19 +173,36 @@ export const createMcpServer = (): McpServer => {
 			return new AndroidRobot(deviceId);
 		}
 
-		// Check if it's a simulator (will later replace all other device types as well)
-		const response = mobilecli.getDevices({
-			platform: "ios",
-			type: "simulator",
-			includeOffline: false,
-		});
+		// Check iOS real device — needs go-ios but not mobilecli
+		try {
+			const iosManager = new IosManager();
+			const iosDevices = iosManager.listDevices();
+			const iosDevice = iosDevices.find(d => d.deviceId === deviceId);
+			if (iosDevice) {
+				return new IosRobot(deviceId);
+			}
+		} catch {
+			// go-ios not available, skip
+		}
 
-		if (response.status === "ok" && response.data && response.data.devices) {
-			for (const device of response.data.devices) {
-				if (device.id === deviceId) {
-					return new MobileDevice(deviceId);
+		// Check iOS simulator — needs mobilecli
+		try {
+			ensureMobilecliAvailable();
+			const response = mobilecli.getDevices({
+				platform: "ios",
+				type: "simulator",
+				includeOffline: false,
+			});
+
+			if (response.status === "ok" && response.data && response.data.devices) {
+				for (const device of response.data.devices) {
+					if (device.id === deviceId) {
+						return new MobileDevice(deviceId);
+					}
 				}
 			}
+		} catch {
+			// mobilecli not available, skip simulator check
 		}
 
 		throw new ActionableError(`Device "${deviceId}" not found. Use the mobile_list_available_devices tool to see available devices.`);
@@ -207,14 +216,10 @@ export const createMcpServer = (): McpServer => {
 		{ readOnlyHint: true },
 		async ({}) => {
 
-			// from today onward, we must have mobilecli working
-			ensureMobilecliAvailable();
-
-			const iosManager = new IosManager();
 			const androidManager = new AndroidDeviceManager();
 			const devices: MobilecliDevice[] = [];
 
-			// Get Android devices with details
+			// Get Android devices — no mobilecli needed
 			const androidDevices = androidManager.getConnectedDevicesWithDetails();
 			for (const device of androidDevices) {
 				devices.push({
@@ -227,8 +232,9 @@ export const createMcpServer = (): McpServer => {
 				});
 			}
 
-			// Get iOS physical devices with details
+			// Get iOS physical devices — needs go-ios, not mobilecli
 			try {
+				const iosManager = new IosManager();
 				const iosDevices = iosManager.listDevicesWithDetails();
 				for (const device of iosDevices) {
 					devices.push({
@@ -240,27 +246,32 @@ export const createMcpServer = (): McpServer => {
 						state: "online",
 					});
 				}
-			} catch (error: any) {
-				// If go-ios is not available, silently skip
+			} catch {
+				// go-ios not available, skip
 			}
 
-			// Get iOS simulators from mobilecli (excluding offline devices)
-			const response = mobilecli.getDevices({
-				platform: "ios",
-				type: "simulator",
-				includeOffline: false,
-			});
-			if (response.status === "ok" && response.data && response.data.devices) {
-				for (const device of response.data.devices) {
-					devices.push({
-						id: device.id,
-						name: device.name,
-						platform: device.platform,
-						type: device.type,
-						version: device.version,
-						state: "online",
-					});
+			// Get iOS simulators — needs mobilecli
+			try {
+				ensureMobilecliAvailable();
+				const response = mobilecli.getDevices({
+					platform: "ios",
+					type: "simulator",
+					includeOffline: false,
+				});
+				if (response.status === "ok" && response.data && response.data.devices) {
+					for (const device of response.data.devices) {
+						devices.push({
+							id: device.id,
+							name: device.name,
+							platform: device.platform,
+							type: device.type,
+							version: device.version,
+							state: "online",
+						});
+					}
 				}
+			} catch {
+				// mobilecli not available, skip simulators
 			}
 
 			const out: MobilecliDevicesResponse = { devices };
@@ -793,6 +804,732 @@ export const createMcpServer = (): McpServer => {
 			const fileSizeMB = (stats.size / (1024 * 1024)).toFixed(2);
 
 			return `Recording stopped. File: ${outputPath} (${fileSizeMB} MB, ~${durationSeconds}s)`;
+		}
+	);
+
+	const classifyElementType = (element: ScreenElement): string => {
+		const type = (element.type || "").toLowerCase();
+		if (type.includes("edittext") || type.includes("textfield") || type.includes("searchfield") || type.includes("searchbar") || type.includes("securetextfield")) {
+			return "INPUT";
+		}
+		if (type.includes("scrollview") || type.includes("recyclerview") || type.includes("listview") || type.includes("collectionview") || type.includes("tableview")) {
+			return "SCROLLABLE";
+		}
+		if (element.checkable || type.includes("checkbox") || type.includes("radiobutton") || type.includes("switch") || type.includes("togglebutton")) {
+			return "OPTION";
+		}
+		if (type.includes("button") || type.includes("imagebutton") || type.includes("chip") || element.clickable) {
+			return "BUTTON";
+		}
+		return "TEXT";
+	};
+
+	const getElementDisplayName = (element: ScreenElement): string => {
+		const raw = element.text || element.label || element.name || element.value || "";
+		// Prefer text/label over resource-id — only fall back to resource-id if no readable text
+		if (!raw && element.identifier) {
+			const parts = element.identifier.split(/[:/]/);
+			const idPart = parts[parts.length - 1] || "";
+			// Skip camelCase/snake_case resource IDs (not human-readable) — they add noise
+			if (/^[a-z][a-zA-Z0-9_]*$/.test(idPart) && idPart.length > 3 && /[_A-Z]/.test(idPart)) {
+				return "";
+			}
+			return idPart;
+		}
+		return raw.trim().replace(/\s+/g, " ").substring(0, 50);
+	};
+
+	// Returns true if a label looks like raw numeric/price data (e.g. "70,993.82", "-1.05%", "171.87M")
+	// These are dynamic values that change constantly and shouldn't be tapped as navigation targets
+	const isPriceOrNumericLabel = (name: string): boolean => {
+		return /^[-+]?[\d,]+\.?\d*[MKBT%]?$/.test(name) ||  // numbers, prices, percentages
+			/^[-+]\d+\.?\d*%$/.test(name) ||                  // percentage change
+			/^\$[\d,]+\.?\d*$/.test(name) ||                  // dollar prices
+			/^\d+D \d+:\d+:\d+$/.test(name);                  // countdown timers
+	};
+
+	type LabeledElements = Array<{ label: string; element: ScreenElement; cx: number; cy: number }>;
+
+	const computeFingerprint = (elements: ScreenElement[], activity: string | null): string => {
+		const parts = elements
+			.map(e => `${e.type}:${e.rect.x},${e.rect.y},${e.rect.width},${e.rect.height}`)
+			.sort()
+			.join("|");
+		const raw = `${activity ?? ""}|${parts}`;
+		let hash = 5381;
+		for (let i = 0; i < raw.length; i++) {
+			hash = Math.imul(hash, 33) ^ raw.charCodeAt(i);
+		}
+		return (hash >>> 0).toString(16).padStart(8, "0");
+	};
+
+	const annotateScreenshot = (screenshot: Buffer, labeled: LabeledElements): Buffer => {
+		const { spawnSync } = require("child_process");
+		const fs = require("fs");
+		const os = require("os");
+		const path = require("path");
+
+		// Check if ImageMagick is available
+		try {
+			const check = spawnSync("magick", ["--version"], { encoding: "utf8" });
+			if (check.status !== 0) {return screenshot;}
+		} catch {
+			return screenshot;
+		}
+
+		const typeColors: Record<string, string> = {
+			BUTTON: "#2196F3",
+			INPUT: "#4CAF50",
+			OPTION: "#FF9800",
+			SCROLLABLE: "#9C27B0",
+			TEXT: "#9E9E9E",
+		};
+
+		const drawArgs: string[] = [];
+		for (const { label, element } of labeled) {
+			const type = label.split(":")[0];
+			const color = typeColors[type] || "#9E9E9E";
+			const { x, y, width, height } = element.rect;
+			if (width <= 0 || height <= 0) {continue;}
+
+			drawArgs.push(
+				"-fill", "none",
+				"-stroke", color,
+				"-strokewidth", "2",
+				"-draw", `rectangle ${x},${y} ${x + width},${y + height}`,
+				"-fill", color,
+				"-stroke", "none",
+				"-pointsize", "20",
+				"-draw", `text ${x + 2},${y > 24 ? y - 4 : y + 20} "${label.replace(/"/g, "").slice(0, 30)}"`,
+			);
+		}
+
+		if (drawArgs.length === 0) {return screenshot;}
+
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mob-ann-"));
+		const inputFile = path.join(tmpDir, "input.png");
+		const outputFile = path.join(tmpDir, "output.png");
+
+		try {
+			fs.writeFileSync(inputFile, screenshot);
+			const result = spawnSync("magick", [inputFile, ...drawArgs, outputFile], {
+				maxBuffer: 20 * 1024 * 1024,
+			});
+			if (result.status !== 0) {return screenshot;}
+			return fs.readFileSync(outputFile);
+		} finally {
+			try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+		}
+	};
+
+	const formatScreenState = (labeled: LabeledElements, activity: string | null): string => {
+		const lines: string[] = [`--- Screen State ---`];
+		if (activity) {lines.push(`Activity: ${activity}`);}
+
+		const byType: Record<string, string[]> = {};
+		for (const e of labeled) {
+			const type = e.label.split(":")[0];
+			if (!byType[type]) {byType[type] = [];}
+			byType[type].push(e.label);
+		}
+
+		// Interactable types first
+		for (const type of ["BUTTON", "INPUT", "OPTION"]) {
+			if (byType[type]) {
+				lines.push(`[${type}] ${byType[type].join(" | ")}`);
+			}
+		}
+		for (const type of Object.keys(byType)) {
+			if (!["BUTTON", "INPUT", "OPTION"].includes(type)) {
+				lines.push(`[${type}] ${byType[type].slice(0, 5).join(" | ")}${byType[type].length > 5 ? ` (+${byType[type].length - 5})` : ""}`);
+			}
+		}
+
+		return lines.join("\n");
+	};
+
+	const buildLabeledElements = (elements: ScreenElement[]): LabeledElements => {
+		const labelCounts = new Map<string, number>();
+		const labeled: LabeledElements = [];
+
+		for (const element of elements) {
+			const type = classifyElementType(element);
+			const name = getElementDisplayName(element);
+			if (!name) {continue;}
+
+			const stateSuffix = element.checkable
+				? (element.checked ? " [ON]" : " [OFF]")
+				: element.selected ? " [active]" : "";
+			const baseLabel = `${type}:${name}${stateSuffix}`;
+			const count = labelCounts.get(baseLabel) || 0;
+			labelCounts.set(baseLabel, count + 1);
+			const label = count === 0 ? baseLabel : `${baseLabel}@${count + 1}`;
+
+			labeled.push({
+				label,
+				element,
+				cx: Math.round(element.rect.x + element.rect.width / 2),
+				cy: Math.round(element.rect.y + element.rect.height / 2),
+			});
+		}
+
+		return labeled;
+	};
+
+	const findByLabel = (labeled: LabeledElements, target: string) => {
+		// Exact match
+		let found = labeled.find(e => e.label === target);
+		if (found) {return found;}
+
+		// Case-insensitive exact match
+		const targetLower = target.toLowerCase();
+		found = labeled.find(e => e.label.toLowerCase() === targetLower);
+		if (found) {return found;}
+
+		// Match by name part only (ignore TYPE: prefix)
+		const targetName = target.includes(":") ? target.split(":").slice(1).join(":").toLowerCase() : targetLower;
+		found = labeled.find(e => {
+			const elementName = e.label.includes(":") ? e.label.split(":").slice(1).join(":").toLowerCase() : e.label.toLowerCase();
+			return elementName === targetName;
+		});
+		if (found) {return found;}
+
+		// Partial match
+		found = labeled.find(e => {
+			const elementName = e.label.includes(":") ? e.label.split(":").slice(1).join(":").toLowerCase() : e.label.toLowerCase();
+			return elementName.includes(targetName) || targetName.includes(elementName);
+		});
+
+		return found;
+	};
+
+	tool(
+		"detect_mob",
+		"Detect & Control Mobile UI",
+		`Analyzes mobile screen UI elements as LLM-friendly labels (BUTTON:X, INPUT:X, OPTION:X, TEXT:X, SCROLLABLE:X) and executes sequential actions against them.
+
+Supported actions:
+- explore: Rich screen analysis — activity, fingerprint, scroll state, all labeled elements with state. Use for app exploration/crawling. Optionally returns annotated screenshot.
+- analyze: Full screen analysis — size, orientation, element breakdown by type, focused element, all labels
+- list: List all labeled elements currently on screen
+- tap TYPE:Label: Tap a labeled element (e.g. "tap BUTTON:Login", "tap TEXT:Next")
+- type INPUT:Label text: Tap an input field and type text (e.g. "type INPUT:email user@test.com")
+- wait N: Wait N milliseconds (e.g. "wait 1000")
+- press BUTTON_NAME: Press a device button — HOME, BACK, ENTER, VOLUME_UP, VOLUME_DOWN
+- scroll up|down|left|right: Scroll the screen in a direction
+- screenshot: Take a screenshot (returns byte size confirmation)
+- login: Auto-fill login form using provided login_credentials (detects username/password fields and submit button)`,
+		{
+			device: z.string().describe("Device identifier. Use mobile_list_available_devices to find available devices."),
+			actions: z.array(z.string()).describe(`Sequential actions to execute. Examples:
+["explore"]
+["analyze"]
+["list"]
+["tap BUTTON:Login"]
+["type INPUT:email test@test.com", "wait 500", "tap BUTTON:Submit"]
+["press BACK", "wait 1000", "explore"]
+["login", "wait 1000", "explore"]`),
+			login_credentials: z.object({
+				username: z.string().describe("Username or email to enter"),
+				password: z.string().describe("Password to enter"),
+				username_field: z.string().optional().describe("Label of the username/email input field. Auto-detected if omitted."),
+				password_field: z.string().optional().describe("Label of the password input field. Auto-detected if omitted."),
+				submit_button: z.string().optional().describe("Label of the login/submit button. Auto-detected if omitted."),
+			}).optional().describe("Credentials to use when 'login' action is triggered"),
+			annotate: z.boolean().optional().describe("If true, explore action returns annotated screenshot with bounding boxes (requires ImageMagick)"),
+		},
+		{ destructiveHint: true },
+		async ({ device, actions, login_credentials, annotate }) => {
+			const robot = getRobotFromDevice(device);
+			const results: string[] = [];
+			const exploreContents: Array<{ type: string; [key: string]: any }> = [];
+			const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+			for (const action of actions) {
+				const trimmed = action.trim();
+
+				if (trimmed === "explore") {
+					const [elements, screenSize, orientation, activity] = await Promise.all([
+						robot.getElementsOnScreen(),
+						robot.getScreenSize(),
+						robot.getOrientation(),
+						robot.getCurrentActivity(),
+					]);
+					const labeled = buildLabeledElements(elements);
+					const fingerprint = computeFingerprint(elements, activity);
+
+					const hasKeyboard = labeled.some(e => e.element.focused && classifyElementType(e.element) === "INPUT");
+					const scrollables = labeled.filter(e => e.element.scrollable);
+
+					const lines: string[] = [
+						`=== Screen Explore ===`,
+						`Activity: ${activity ?? "unknown"}`,
+						`Fingerprint: ${fingerprint}`,
+						`Size: ${screenSize.width}x${screenSize.height}px`,
+						`Orientation: ${orientation}`,
+						`Keyboard visible: ${hasKeyboard ? "yes" : "no"}`,
+						`Scrollable areas: ${scrollables.length > 0 ? scrollables.map(e => e.label).join(", ") : "none"}`,
+						`Total elements: ${labeled.length}`,
+						``,
+						`Interactable elements:`,
+					];
+
+					const interactable = labeled.filter(e => ["BUTTON", "INPUT", "OPTION"].includes(e.label.split(":")[0]));
+					for (const e of interactable) {
+						const statePart = e.element.checkable
+							? ` [${e.element.checked ? "ON" : "OFF"}]`
+							: e.element.selected ? " [active]" : "";
+						lines.push(`  ${e.label}${statePart} (${e.cx}, ${e.cy})`);
+					}
+
+					lines.push(``, `All elements:`);
+					for (const e of labeled) {
+						lines.push(`  ${e.label} (${e.cx}, ${e.cy})`);
+					}
+
+					const textContent = { type: "text" as const, text: lines.join("\n") };
+
+					if (annotate) {
+						const screenshot = await robot.getScreenshot();
+						const annotated = annotateScreenshot(screenshot, labeled);
+						const base64 = annotated.toString("base64");
+						exploreContents.push(textContent, { type: "image" as const, data: base64, mimeType: "image/png" });
+					} else {
+						exploreContents.push(textContent);
+					}
+					continue;
+				}
+
+				if (trimmed === "analyze") {
+					const [elements, screenSize, orientation] = await Promise.all([
+						robot.getElementsOnScreen(),
+						robot.getScreenSize(),
+						robot.getOrientation(),
+					]);
+					const labeled = buildLabeledElements(elements);
+
+					const byType: Record<string, string[]> = {};
+					for (const e of labeled) {
+						const type = e.label.split(":")[0];
+						if (!byType[type]) {byType[type] = [];}
+						byType[type].push(e.label);
+					}
+
+					const focused = labeled.find(e => e.element.focused);
+					const hasKeyboard = labeled.some(e => e.element.focused && classifyElementType(e.element) === "INPUT");
+
+					const lines: string[] = [
+						`=== Screen Analysis ===`,
+						`Size: ${screenSize.width}x${screenSize.height}px`,
+						`Orientation: ${orientation}`,
+						`Keyboard visible: ${hasKeyboard ? "yes (input focused)" : "no"}`,
+						`Total elements: ${labeled.length}`,
+						``,
+					];
+
+					for (const [type, labels] of Object.entries(byType)) {
+						lines.push(`[${type}] (${labels.length})`);
+						for (const label of labels) {
+							const e = labeled.find(l => l.label === label)!;
+							const focusMark = e.element.focused ? " ← focused" : "";
+							lines.push(`  ${label} (${e.cx}, ${e.cy})${focusMark}`);
+						}
+						lines.push(``);
+					}
+
+					if (focused) {
+						lines.push(`Focused: ${focused.label}`);
+					}
+
+					results.push(lines.join("\n"));
+					continue;
+				}
+
+				if (trimmed === "list") {
+					const elements = await robot.getElementsOnScreen();
+					const labeled = buildLabeledElements(elements);
+					results.push(`Elements:\n${labeled.map(e => `  ${e.label} (${e.cx}, ${e.cy})`).join("\n")}`);
+					continue;
+				}
+
+				const waitMatch = trimmed.match(/^wait\s+(\d+)$/);
+				if (waitMatch) {
+					await sleep(parseInt(waitMatch[1], 10));
+					results.push(`Waited ${waitMatch[1]}ms`);
+					continue;
+				}
+
+				if (trimmed === "screenshot") {
+					const screenshot = await robot.getScreenshot();
+					results.push(`Screenshot taken (${screenshot.length} bytes)`);
+					continue;
+				}
+
+				if (trimmed === "login") {
+					if (!login_credentials) {
+						results.push(`ERROR: login action requires login_credentials parameter`);
+						continue;
+					}
+					const elements = await robot.getElementsOnScreen();
+					const labeled = buildLabeledElements(elements);
+
+					const inputs = labeled.filter(e => classifyElementType(e.element) === "INPUT");
+					if (inputs.length < 1) {
+						results.push(`ERROR: No INPUT fields found on screen for login`);
+						continue;
+					}
+
+					// Find username field
+					const usernameField = login_credentials.username_field
+						? findByLabel(labeled, login_credentials.username_field)
+						: inputs.find(e => {
+							const l = (e.label + (e.element.identifier ?? "")).toLowerCase();
+							return l.includes("email") || l.includes("user") || l.includes("id") || l.includes("phone") || l.includes("아이디") || l.includes("이메일");
+						}) ?? inputs[0];
+
+					if (!usernameField) {
+						results.push(`ERROR: Username field not found`);
+						continue;
+					}
+
+					await robot.tap(usernameField.cx, usernameField.cy);
+					await sleep(300);
+					await robot.sendKeys(login_credentials.username);
+					results.push(`Typed username into ${usernameField.label}`);
+					await sleep(300);
+
+					// Find password field
+					const passwordField = login_credentials.password_field
+						? findByLabel(labeled, login_credentials.password_field)
+						: inputs.find(e => {
+							const l = (e.label + (e.element.identifier ?? "")).toLowerCase();
+							return l.includes("pass") || l.includes("pw") || l.includes("비밀") || l.includes("password");
+						}) ?? inputs[1];
+
+					if (passwordField) {
+						await robot.tap(passwordField.cx, passwordField.cy);
+						await sleep(300);
+						await robot.sendKeys(login_credentials.password);
+						results.push(`Typed password into ${passwordField.label}`);
+						await sleep(300);
+					}
+
+					// Find submit button
+					const submitButton = login_credentials.submit_button
+						? findByLabel(labeled, login_credentials.submit_button)
+						: labeled.find(e => {
+							const l = (e.label).toLowerCase();
+							return (classifyElementType(e.element) === "BUTTON") &&
+								(l.includes("login") || l.includes("sign in") || l.includes("로그인") || l.includes("submit") || l.includes("확인") || l.includes("next") || l.includes("continue"));
+						});
+
+					if (submitButton) {
+						await robot.tap(submitButton.cx, submitButton.cy);
+						results.push(`Tapped submit button: ${submitButton.label}`);
+						await sleep(1500);
+					} else {
+						await robot.pressButton("ENTER");
+						results.push(`Pressed ENTER (submit button not found)`);
+						await sleep(1500);
+					}
+					const [loginEls, loginAct] = await Promise.all([robot.getElementsOnScreen(), robot.getCurrentActivity()]);
+					results.push(formatScreenState(buildLabeledElements(loginEls), loginAct));
+					continue;
+				}
+
+				const pressMatch = trimmed.match(/^press\s+(\w+)$/i);
+				if (pressMatch) {
+					await robot.pressButton(pressMatch[1].toUpperCase() as any);
+					await sleep(500);
+					const [els, act] = await Promise.all([robot.getElementsOnScreen(), robot.getCurrentActivity()]);
+					results.push(`Pressed ${pressMatch[1].toUpperCase()}\n${formatScreenState(buildLabeledElements(els), act)}`);
+					continue;
+				}
+
+				const scrollMatch = trimmed.match(/^scroll\s+(up|down|left|right)$/i);
+				if (scrollMatch) {
+					await robot.swipe(scrollMatch[1].toLowerCase() as any);
+					await sleep(500);
+					const [els, act] = await Promise.all([robot.getElementsOnScreen(), robot.getCurrentActivity()]);
+					results.push(`Scrolled ${scrollMatch[1]}\n${formatScreenState(buildLabeledElements(els), act)}`);
+					continue;
+				}
+
+				const typeMatch = trimmed.match(/^type\s+(\S+)\s+(.+)$/);
+				if (typeMatch) {
+					const elements = await robot.getElementsOnScreen();
+					const labeled = buildLabeledElements(elements);
+					const found = findByLabel(labeled, typeMatch[1].trim());
+					if (!found) {
+						results.push(`ERROR: Element "${typeMatch[1]}" not found. Available: ${labeled.map(e => e.label).join(", ")}`);
+					} else {
+						await robot.tap(found.cx, found.cy);
+						await sleep(200);
+						await robot.sendKeys(typeMatch[2]);
+						await sleep(400);
+						const [els, act] = await Promise.all([robot.getElementsOnScreen(), robot.getCurrentActivity()]);
+						results.push(`Typed "${typeMatch[2]}" into ${found.label}\n${formatScreenState(buildLabeledElements(els), act)}`);
+					}
+					continue;
+				}
+
+				const tapMatch = trimmed.match(/^tap\s+(.+)$/);
+				if (tapMatch) {
+					const elements = await robot.getElementsOnScreen();
+					const labeled = buildLabeledElements(elements);
+					const found = findByLabel(labeled, tapMatch[1].trim());
+					if (!found) {
+						results.push(`ERROR: Element "${tapMatch[1]}" not found. Available: ${labeled.map(e => e.label).join(", ")}`);
+					} else {
+						await robot.tap(found.cx, found.cy);
+						await sleep(600);
+						const [els, act] = await Promise.all([robot.getElementsOnScreen(), robot.getCurrentActivity()]);
+						results.push(`Tapped ${found.label} at (${found.cx}, ${found.cy})\n${formatScreenState(buildLabeledElements(els), act)}`);
+					}
+					continue;
+				}
+
+				results.push(`ERROR: Unknown action "${trimmed}"`);
+			}
+
+			if (exploreContents.length > 0) {
+				const textParts = results.length > 0 ? [{ type: "text" as const, text: results.join("\n") }] : [];
+				return { content: [...textParts, ...exploreContents] };
+			}
+			return results.join("\n");
+		}
+	);
+
+	tool(
+		"mobile_explore_app",
+		"Explore App Screens",
+		`Autonomously explores all reachable screens of the currently open app using BFS/DFS.
+Taps each interactable element, records the resulting screen (activity + fingerprint), and backtracks.
+Returns a map of all unique screens discovered with their elements.
+
+Options:
+- max_depth: How many levels deep to explore (default 2)
+- max_screens: Stop after discovering this many unique screens (default 30)
+- tap_wait_ms: Wait after each tap in ms (default 1200)
+- skip_labels: Additional element labels to skip tapping (e.g. ["Logout", "Delete"])`,
+		{
+			device: z.string().describe("Device identifier. Use mobile_list_available_devices to find available devices."),
+			max_depth: z.number().optional().describe("Max exploration depth (default 2)"),
+			max_screens: z.number().optional().describe("Max unique screens to discover (default 30)"),
+			tap_wait_ms: z.number().optional().describe("Wait ms after each tap (default 1200)"),
+			skip_labels: z.array(z.string()).optional().describe("Element labels to skip tapping"),
+		},
+		{ destructiveHint: true },
+		async ({ device, max_depth = 2, max_screens = 30, tap_wait_ms = 1200, skip_labels = [] }) => {
+			const robot = getRobotFromDevice(device);
+			const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+			const computeFp = (elements: ReturnType<typeof buildLabeledElements>, activity: string | null): string => {
+				const parts = elements
+					.map(e => `${e.element.type}:${e.element.rect.x},${e.element.rect.y},${e.element.rect.width},${e.element.rect.height}`)
+					.sort().join("|");
+				const raw = `${activity ?? ""}|${parts}`;
+				let hash = 5381;
+				for (let i = 0; i < raw.length; i++) {hash = Math.imul(hash, 33) ^ raw.charCodeAt(i);}
+				return (hash >>> 0).toString(16).padStart(8, "0");
+			};
+
+			// Labels to never tap: pure icon/symbol labels or dynamic numeric/price data
+			const isIconOnly = (label: string): boolean => {
+				const name = label.split(":").slice(1).join(":").replace(/ \[.*\]$/, "");
+				if (name.length <= 2 || !/[a-zA-Z0-9가-힣]/.test(name)) {return true;}
+				if (isPriceOrNumericLabel(name)) {return true;}
+				// Skip camelCase/snake_case resource IDs leaked as labels
+				if (/^[a-z][a-zA-Z0-9_]*$/.test(name) && /[_A-Z]/.test(name)) {return true;}
+				return false;
+			};
+
+			const skipSet = new Set((skip_labels as string[]).map((s: string) => s.toLowerCase()));
+
+			interface ScreenRecord {
+				activity: string | null;
+				fp: string;
+				buttons: string[];
+				inputs: string[];
+				texts: string[];
+			}
+
+			const visited = new Map<string, ScreenRecord>();
+			const log: string[] = [];
+
+			// Determine the target package from the initial screen
+			const initialActivity = await robot.getCurrentActivity();
+			const targetPackage = initialActivity ? initialActivity.split("/")[0] : null;
+			if (targetPackage) {
+				log.push(`Target package: ${targetPackage}`);
+			} else {
+				throw new ActionableError("Could not determine current app package. Make sure an app is open.");
+			}
+
+			// Check if current screen is still within the target app
+			const isInTargetApp = (activity: string | null): boolean => {
+				if (!activity) {return false;}
+				return activity.startsWith(targetPackage + "/") || activity.startsWith(targetPackage);
+			};
+
+			// Recover back into the target app (press BACK up to N times)
+			const recoverToApp = async (): Promise<boolean> => {
+				for (let i = 0; i < 5; i++) {
+					const activity = await robot.getCurrentActivity();
+					if (isInTargetApp(activity)) {return true;}
+					log.push(`  [recover] outside app (${activity}), pressing BACK...`);
+					await robot.pressButton("BACK");
+					await sleep(800);
+				}
+				// Last resort: re-launch the app
+				const activity = await robot.getCurrentActivity();
+				if (!isInTargetApp(activity)) {
+					log.push(`  [recover] re-launching ${targetPackage}`);
+					await robot.launchApp(targetPackage);
+					await sleep(1500);
+				}
+				const finalActivity = await robot.getCurrentActivity();
+				return isInTargetApp(finalActivity);
+			};
+
+			const getScreen = async () => {
+				const [elements, screenSize, orientation, activity] = await Promise.all([
+					robot.getElementsOnScreen(),
+					robot.getScreenSize(),
+					robot.getOrientation(),
+					robot.getCurrentActivity(),
+				]);
+				const labeled = buildLabeledElements(elements);
+				const fp = computeFp(labeled, activity);
+				return { activity, fp, screenSize, orientation, labeled };
+			};
+
+			const explore = async (depth: number, parentFp: string | null): Promise<void> => {
+				if (depth > max_depth || visited.size >= max_screens) {return;}
+
+				// Guard: ensure we're in the target app before reading screen
+				if (!isInTargetApp(await robot.getCurrentActivity())) {
+					const recovered = await recoverToApp();
+					if (!recovered) {
+						log.push(`  [abort] could not return to ${targetPackage}`);
+						return;
+					}
+				}
+
+				const screen = await getScreen();
+
+				// Guard: if we somehow ended up outside the app, abort this branch
+				if (!isInTargetApp(screen.activity)) {
+					log.push(`  [skip] outside target app: ${screen.activity}`);
+					await recoverToApp();
+					return;
+				}
+
+				if (visited.has(screen.fp)) {return;}
+
+				const buttons = screen.labeled.filter(e => ["BUTTON", "INPUT", "OPTION"].includes(e.label.split(":")[0]));
+				const inputs = screen.labeled.filter(e => e.label.startsWith("INPUT:"));
+				const texts = screen.labeled.filter(e => e.label.startsWith("TEXT:"));
+
+				visited.set(screen.fp, {
+					activity: screen.activity,
+					fp: screen.fp,
+					buttons: buttons.map(b => b.label),
+					inputs: inputs.map(i => i.label),
+					texts: texts.map(t => t.label),
+				});
+
+				const indent = "  ".repeat(depth);
+				log.push(`${indent}[depth=${depth}] ${screen.activity ?? "unknown"} (fp=${screen.fp})`);
+				log.push(`${indent}  size=${screen.screenSize.width}x${screen.screenSize.height} orientation=${screen.orientation}`);
+				if (inputs.length > 0) {log.push(`${indent}  inputs: ${inputs.map(i => i.label).join(", ")}`);}
+				log.push(`${indent}  buttons(${buttons.length}): ${buttons.map(b => b.label).join(" | ")}`);
+				if (texts.length > 0) {log.push(`${indent}  texts: ${texts.slice(0, 5).map(t => t.label).join(" | ")}${texts.length > 5 ? ` (+${texts.length - 5} more)` : ""}`);}
+
+				// Deduplicated, filterable buttons to tap
+				const seen = new Set<string>();
+				const toTap = buttons.filter(b => {
+					if (isIconOnly(b.label)) {return false;}
+					if (skipSet.has(b.label.toLowerCase())) {return false;}
+					if (skipSet.has((b.label.split(":")[1] ?? "").toLowerCase())) {return false;}
+					if (seen.has(b.label)) {return false;}
+					seen.add(b.label);
+					return true;
+				});
+
+				for (const btn of toTap) {
+					if (visited.size >= max_screens) {break;}
+
+					log.push(`${indent}  >> tap [${btn.label}] (${btn.cx},${btn.cy})`);
+					await robot.tap(btn.cx, btn.cy);
+					await sleep(tap_wait_ms);
+
+					const newActivity = await robot.getCurrentActivity();
+
+					// Guard: if tap navigated outside the app, recover immediately
+					if (!isInTargetApp(newActivity)) {
+						log.push(`${indent}  [left app → ${newActivity}] recovering...`);
+						await recoverToApp();
+						continue;
+					}
+
+					const newScreen = await getScreen();
+					if (newScreen.fp === screen.fp) {continue;} // nothing changed
+					if (visited.has(newScreen.fp)) {
+						log.push(`${indent}  [already visited ${newScreen.fp}]`);
+						// Only BACK if activity changed (push nav), not for tab switches
+						if (newScreen.activity !== screen.activity) {
+							await robot.pressButton("BACK");
+							await sleep(600);
+						}
+						continue;
+					}
+
+					const isSameActivity = newScreen.activity === screen.activity;
+
+					if (isSameActivity) {
+						// Tab/lateral switch — explore at same depth, no BACK needed
+						log.push(`${indent}  [tab → ${newScreen.fp}]`);
+						await explore(depth, null);
+					} else {
+						// Push navigation — deeper screen, needs BACK to return
+						await explore(depth + 1, screen.fp);
+
+						if (!isInTargetApp(await robot.getCurrentActivity())) {
+							await recoverToApp();
+							continue;
+						}
+
+						const afterExplore = await getScreen();
+						if (afterExplore.fp !== screen.fp) {
+							log.push(`${indent}  << BACK`);
+							await robot.pressButton("BACK");
+							await sleep(800);
+						}
+					}
+				}
+			};
+
+			log.push(`=== App Exploration Started ===`);
+			log.push(`target=${targetPackage} max_depth=${max_depth} max_screens=${max_screens}`);
+			log.push(``);
+
+			await explore(0, null);
+
+			log.push(``);
+			log.push(`=== Exploration Complete: ${visited.size} unique screens ===`);
+			log.push(``);
+
+			let screenNum = 1;
+			for (const [fp, info] of visited) {
+				log.push(`Screen ${screenNum++}: [${fp}] ${info.activity ?? "unknown"}`);
+				if (info.inputs.length > 0) {log.push(`  inputs: ${info.inputs.join(", ")}`);}
+				if (info.buttons.length > 0) {log.push(`  buttons: ${info.buttons.slice(0, 8).join(" | ")}${info.buttons.length > 8 ? ` (+${info.buttons.length - 8} more)` : ""}`);}
+				if (info.texts.length > 0) {log.push(`  texts: ${info.texts.slice(0, 5).join(" | ")}${info.texts.length > 5 ? ` (+${info.texts.length - 5} more)` : ""}`);}
+				log.push(``);
+			}
+
+			return log.join("\n");
 		}
 	);
 

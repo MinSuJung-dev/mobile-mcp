@@ -34,6 +34,11 @@ export interface ScreenElement {
 
 	// currently only on android tv
 	focused?: boolean;
+	clickable?: boolean;
+	checkable?: boolean;
+	checked?: boolean;
+	selected?: boolean;
+	scrollable?: boolean;
 }
 
 export class ActionableError extends Error {
@@ -144,4 +149,10 @@ export interface Robot {
 	 * Get the current screen orientation.
 	 */
 	getOrientation(): Promise<Orientation>;
+
+	/**
+	 * Get current foreground app activity (package/activity).
+	 * Returns null if not available.
+	 */
+	getCurrentActivity(): Promise<string | null>;
 }

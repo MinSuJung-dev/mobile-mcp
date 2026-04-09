@@ -280,4 +280,8 @@ export class Simctl implements Robot {
 		const wda = await this.wda();
 		return wda.getOrientation();
 	}
+
+	public async getCurrentActivity(): Promise<string | null> {
+		return null;
+	}
 }

@@ -19,9 +19,13 @@ interface UiAutomatorXmlNode {
 	bounds?: string;
 	hint?: string;
 	focused?: string;
+	clickable?: string;
 	checkable?: string;
+	checked?: string;
+	selected?: string;
 	"content-desc"?: string;
 	"resource-id"?: string;
+	scrollable?: string;
 }
 
 interface UiAutomatorXml {
@@ -321,16 +325,17 @@ export class AndroidRobot implements Robot {
 		return this.adb("exec-out", "screencap", "-p", "-d", `${displayId}`);
 	}
 
-	private collectElements(node: UiAutomatorXmlNode): ScreenElement[] {
+	private collectElements(node: UiAutomatorXmlNode, inheritedClickable = false): ScreenElement[] {
 		const elements: Array<ScreenElement> = [];
+		const isClickable = node.clickable === "true" || inheritedClickable;
 
 		if (node.node) {
 			if (Array.isArray(node.node)) {
 				for (const childNode of node.node) {
-					elements.push(...this.collectElements(childNode));
+					elements.push(...this.collectElements(childNode, isClickable));
 				}
 			} else {
-				elements.push(...this.collectElements(node.node));
+				elements.push(...this.collectElements(node.node, isClickable));
 			}
 		}
 
@@ -345,6 +350,23 @@ export class AndroidRobot implements Robot {
 			if (node.focused === "true") {
 				// only provide it if it's true, otherwise don't confuse llm
 				element.focused = true;
+			}
+
+			if (isClickable) {
+				element.clickable = true;
+			}
+
+			if (node.checkable === "true") {
+				element.checkable = true;
+				element.checked = node.checked === "true";
+			}
+
+			if (node.selected === "true") {
+				element.selected = true;
+			}
+
+			if (node.scrollable === "true") {
+				element.scrollable = true;
 			}
 
 			const resourceId = node["resource-id"];
@@ -476,18 +498,49 @@ export class AndroidRobot implements Robot {
 		return rotation === "0" ? "portrait" : "landscape";
 	}
 
+	public async getCurrentActivity(): Promise<string | null> {
+		try {
+			const output = this.adb("shell", "dumpsys", "window").toString();
+			const match = output.match(/mCurrentFocus=Window\{[^ ]+ [^ ]+ ([^\s/}]+\/[^\s}]+)\}/);
+			return match ? match[1] : null;
+		} catch {
+			return null;
+		}
+	}
+
 	private async getUiAutomatorDump(): Promise<string> {
 		for (let tries = 0; tries < 10; tries++) {
 			const dump = this.adb("exec-out", "uiautomator", "dump", "/dev/tty").toString();
 			// note: we're not catching other errors here. maybe we should check for <?xml
 			if (dump.includes("null root node returned by UiTestAutomationBridge")) {
-				// uncomment for debugging
-				// const screenshot = await this.getScreenshot();
-				// console.error("Failed to get UIAutomator XML. Here's a screenshot: " + screenshot.toString("base64"));
 				continue;
 			}
 
-			return dump.substring(dump.indexOf("<?xml"));
+			const xmlIndex = dump.indexOf("<?xml");
+			if (xmlIndex !== -1) {
+				return dump.substring(xmlIndex);
+			}
+
+			// /dev/tty failed to capture XML (e.g. "ERROR: could not get idle state") — fallback to file
+			// Note: uiautomator dump may exit non-zero but still write the file, so we ignore exit code
+			try {
+				execFileSync(getAdbPath(), ["-s", this.deviceId, "shell", "uiautomator", "dump", "/sdcard/ui.xml"], {
+					maxBuffer: MAX_BUFFER_SIZE,
+					timeout: TIMEOUT,
+					stdio: "pipe",
+				});
+			} catch {
+				// dump may exit non-zero even on success — still try to read the file
+			}
+			try {
+				const fileDump = this.adb("shell", "cat", "/sdcard/ui.xml").toString();
+				const fileXmlIndex = fileDump.indexOf("<?xml");
+				if (fileXmlIndex !== -1) {
+					return fileDump.substring(fileXmlIndex);
+				}
+			} catch {
+				// ignore, retry
+			}
 		}
 
 		throw new ActionableError("Failed to get UIAutomator XML");

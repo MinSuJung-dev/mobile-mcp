@@ -240,6 +240,10 @@ export class IosRobot implements Robot {
 		const wda = await this.wda();
 		return await wda.getOrientation();
 	}
+
+	public async getCurrentActivity(): Promise<string | null> {
+		return null;
+	}
 }
 
 export class IosManager {

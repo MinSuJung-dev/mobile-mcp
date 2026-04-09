@@ -218,4 +218,8 @@ export class MobileDevice implements Robot {
 		const response = JSON.parse(this.runCommand(["device", "orientation", "get"])) as OrientationResponse;
 		return response.data.orientation;
 	}
+
+	public async getCurrentActivity(): Promise<string | null> {
+		return null;
+	}
 }
